@@ -1,0 +1,6 @@
+build/
+.env
+*.exe
+*.o
+*.obj
+*.out
