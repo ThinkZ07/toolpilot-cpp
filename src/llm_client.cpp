@@ -27,8 +27,14 @@ std::string LLMClient::simulate_llm_response(const std::vector<std::pair<std::st
         last_message.find("几点") != std::string::npos) {
         auto now = std::chrono::system_clock::now();
         std::time_t t = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_buf{};
+    #ifdef _WIN32
+        localtime_s(&tm_buf, &t);
+    #else
+        localtime_r(&t, &tm_buf);
+    #endif
         char buf[100];
-        std::strftime(buf, sizeof(buf), "现在是 %Y-%m-%d %H:%M:%S", std::localtime(&t));
+        std::strftime(buf, sizeof(buf), "现在是 %Y-%m-%d %H:%M:%S", &tm_buf);
         return std::string(buf) + "\n\n（这是通过代码获取的，但 LLM 理解了你的意图）";
     }
         
@@ -39,26 +45,31 @@ std::string LLMClient::simulate_llm_response(const std::vector<std::pair<std::st
             "- 你能做什么\n";
 }
 
-LLMResponse LLMClient::chat(const boost::json::array& message, const boost::json::array& tools){
+boost::asio::awaitable<LLMResponse> LLMClient::chat(const boost::json::array& message, const boost::json::array& tools){
     if(api_key_.empty()){
         throw std::runtime_error("DEEPSEEK_API_KEY 未配置");
     }
+    if(!https_){
+        throw std::runtime_error("AsyncHttpsClient 未初始化");
+    }
     boost::json::object req_body;
     req_body["model"] = "deepseek-flash";
-    req_body["messages"] = message;
+    req_body["messages"] = std::move(message);
     req_body["thinking"] = boost::json::object{{"type", "enabled"}};
     req_body["reasoning_effort"] = "high";
     req_body["stream"] = false;
     if(!tools.empty()){
-        req_body["tools"] = tools;
+        req_body["tools"] = std::move(tools);
         req_body["tool_choice"] = "auto";
     }
-    std::string resp_str = https_post(
+    std::map<std::string, std::string> headers = {
+        {"Authorization", "Bearer " + api_key_}
+    };
+    std::string resp_str = co_await https_->post(
         "api.deepseek.com",
         "/chat/completions",
         boost::json::serialize(req_body),
-        {{"Authorization", "Bearer " + api_key_}},
-        "application/json");
+        std::move(headers));
     auto resp_json = boost::json::parse(resp_str).as_object();
     if(!resp_json.contains("choices") || !resp_json["choices"].is_array() || resp_json["choices"].as_array().empty()){
         throw std::runtime_error("DeepSeek 响应缺少 choices");
@@ -76,8 +87,8 @@ LLMResponse LLMClient::chat(const boost::json::array& message, const boost::json
             call.id = std::string(tc_obj.at("id").as_string());
             call.name = std::string(func.at("name").as_string());
             call.arguments = std::string(func.at("arguments").as_string());
-            result.tool_calls.push_back(call);
+            result.tool_calls.push_back(std::move(call));
         }
     }
-    return result;
+    co_return result;
 }

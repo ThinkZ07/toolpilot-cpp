@@ -1,6 +1,7 @@
 #include<boost/json.hpp>
 #include<sstream>
 #include<iostream>
+#include<memory>
 #include<regex>
 #include"server.h"
 #include"utils.h"
@@ -13,78 +14,8 @@
 // \r\n                                 ← 空行，标志头部结束
 // hello                                ← 正文（body），长度由 Content-Length 决定
 //======================================================================
-bool HttpParser::parse(const char* data, size_t length, Request& req){
-    buffer_.append(data, length);
-    size_t header_end = buffer_.find("\r\n\r\n");
-    // 请求头未完全接收
-    if(header_end == std::string::npos){
-        return false;
-    }
-    // 解析请求头
-    if(!parse_headers(buffer_.substr(0, header_end), req)){
-        return false;
-    }
-    size_t body_start = header_end + 4; // 跳过\r\n\r\n
-    auto it = req.headers.find("Content-Length");
-    if(it != req.headers.end()){
-        size_t content_length = std::stoul(it->second);
-        // 请求体未完全接收
-        if(buffer_.size() < body_start + content_length){
-            return false;
-        }
-        req.body = buffer_.substr(body_start, content_length);
-    }
-    buffer_.clear();
-    return true;
-}
-
-bool HttpParser::parse_headers(const std::string& header_data, Request& req){
-    // 处理请求行
-    std::istringstream stream(header_data);
-    std::string line;
-    if(!std::getline(stream, line)){
-        return false;
-    }
-    // 去除尾部空格
-    if(!line.empty() && line.back() == '\r'){
-        line.pop_back();
-    }
-    std::istringstream request_line(line);
-    // GET /path?name=abc HTTP/1.1
-    if(!(request_line >> req.method >> req.path >> req.version)){
-        return false;
-    }
-    // 解析路径 /path?name=abc
-    //            ↑      ↑
-    //           路径  查询参数
-    size_t query_pos = req.path.find('?');
-    if(query_pos != std::string::npos){
-        req.query_string = req.path.substr(query_pos + 1);
-        req.path = req.path.substr(0, query_pos);
-        // 解析查询参数
-        parse_query_string(req.query_string, req.query_params);
-    }
-    // 处理头部字段
-    // Host: example.com\r\n                ← 头部字段
-    // Content-Length: 5\r\n
-    // \r\n                                 ← 空行，标志头部结束
-    while(getline(stream, line)){
-        if(!line.empty() && line.back() == '\r'){
-            line.pop_back();
-        }
-        if(line.empty()) continue;
-        size_t colon = line.find(':');
-        if(colon != std::string::npos){
-            std::string key = line.substr(0, colon);
-            std::string value = line.substr(colon + 1);
-            trim(value);
-            req.headers[key] = value;
-        }
-    }
-    return true;
-}
-
-void HttpParser::parse_query_string(const std::string& qs, std::map<std::string, std::string>& params){
+namespace{
+void parse_query_string(const std::string& qs, std::map<std::string, std::string>& params){
     std::istringstream stream(qs);
     std::string pair;
     while(getline(stream, pair, '&')){
@@ -96,6 +27,30 @@ void HttpParser::parse_query_string(const std::string& qs, std::map<std::string,
         }
     }
 }
+Request to_request(const boost::beast::http::request<boost::beast::http::string_body>& src){
+    Request req;
+    req.method = std::string(src.method_string());
+    req.version = src.version() == 1 ? "HTTP/1.1" : "HTTP/1.0";
+    std::string target = std::string(src.target());
+    size_t query_pos = target.find('?');
+    if(query_pos != std::string::npos){
+        req.path = target.substr(0, query_pos);
+        req.query_string = target.substr(query_pos + 1);
+        parse_query_string(req.query_string, req.query_params);
+    }
+    else req.path = target;
+    for(const auto& field : src){
+        req.headers[std::string(field.name_string())] = std::string(field.value());
+    }
+    req.body = src.body();
+    return req;
+}
+Response make_error(boost::beast::http::status status, const std::string& message){
+    boost::json::object obj;
+    obj["error"] = message;
+    return Response{status, boost::json::serialize(obj)};
+}
+}   //namespace
 
 //======================================================================
 // 路由匹配
@@ -103,7 +58,7 @@ void HttpParser::parse_query_string(const std::string& qs, std::map<std::string,
 void Router::add_route(const std::string& method, const std::string& path, Handler handler){
     Route route;
     route.method = method;
-    route.handler = handler;
+    route.handler = std::move(handler);
     // 解析路径参数（如 /users/:id 中的 :id）
     std::istringstream stream(path);
     std::string segment;
@@ -121,6 +76,7 @@ void Router::add_route(const std::string& method, const std::string& path, Handl
         }
     }
     route.path = pattern.empty() ? "/" : pattern;
+    route.regex = std::move(route.path);
     // 加到路由集合
     routes_.push_back(std::move(route));
 }
@@ -130,9 +86,8 @@ std::optional<RouteMatch> Router::match(const std::string& method, const std::st
         if(route.method != "*" && route.method != method){
             continue;
         }
-        std::regex route_regex(route.path);
         std::smatch match;
-        if(std::regex_match(path, match, route_regex)){
+        if(std::regex_match(path, match, route.regex)){
             RouteMatch result;
             result.handler = route.handler;
             // /user/:id ← route.param_name[i]
@@ -149,150 +104,191 @@ std::optional<RouteMatch> Router::match(const std::string& method, const std::st
 //======================================================================
 // 主服务器类
 //======================================================================
-void Session::do_read(){
-    // async_read_some：异步读取数据
-    // 参数1：socket（数据从哪来）
-    // 参数2：缓冲区（数据存到哪）
-    // 参数3：回调函数（读完之后做什么）
+void Session::start(){
     auto self = shared_from_this();
-    socket_.async_read_some(boost::asio::buffer(buffer_),
-        [this, self](boost::system::error_code ec, std::size_t length){
-            if(ec){
-                // 错误处理：客户端断开、网络错误等
-                if (ec == boost::asio::error::eof) {
-                    std::cout << "Client disconnected normally\n";
-                } else {
-                std::cerr << "Read error: " << ec.message() << "\n";
-                }
-                return;
-            }
-            if(parser_.parse(buffer_.data(), length, request_)){
-                handle_request();
-            }
-            else{
-                do_read();
+    boost::asio::co_spawn(stream_.get_executor(),
+        [self]() -> boost::asio::awaitable<void>{
+            co_await self->run();
+        },
+        [](std::exception_ptr ep){
+            if(!ep) return;
+            try{
+                std::rethrow_exception(ep);
+            }catch(std::exception& e){
+                std::cerr << "[session] " << e.what() << "\n";
             }
         });
 }
 
-void Session::handle_request(){
-    auto match = router_.match(request_.method, request_.path);
-    std::string body;
-    std::string status = "200 OK";
-    if (!match) {
-        status = "404 Not Found";
-        body = "Not Found\n";
-    } 
-    else {
-        body = match->handler(request_);
-        if(body.find("error") != std::string::npos){
-            status = "400 Bad Request";
+boost::asio::awaitable<void> Session::run(){
+    for(;;){
+        boost::beast::http::request_parser<boost::beast::http::string_body> parser;
+        parser.body_limit(1024 * 1024);
+        parser.header_limit(16 * 1024);
+        // 异步读请求
+        boost::system::error_code ec;
+        stream_.expires_after(std::chrono::seconds(30));
+        co_await boost::beast::http::async_read(
+            stream_, buffer_, parser,
+            boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+        if(ec){
+            if(ec != boost::beast::http::error::end_of_stream &&
+               ec != boost::asio::error::eof &&
+               ec != boost::asio::error::operation_aborted){
+                std::cerr << "[session] read: " << ec.what() << "\n";
+            }
+            break;
         }
+        auto http_req = parser.release();
+        Request req = to_request(http_req);
+        // 路由匹配与异步handler
+        Response hr;
+        try{
+            auto match = router_.match(req.method, req.path);
+            if(!match){
+                hr = make_error(boost::beast::http::status::not_found, "Not Found");
+            }
+            else{
+                hr = co_await match->handler(req);
+            }
+        }catch(std::exception& e){
+            hr = make_error(boost::beast::http::status::internal_server_error, e.what());
+        }
+        // 构造响应
+        boost::beast::http::response<boost::beast::http::string_body> res{
+            hr.status, http_req.version()};
+        res.set(boost::beast::http::field::content_type, hr.content_type);
+        res.set(boost::beast::http::field::server, "ThinkZ");
+        res.keep_alive(http_req.keep_alive());
+        res.body() = std::move(hr.body);
+        res.prepare_payload();
+        // 异步写响应
+        stream_.expires_after(std::chrono::seconds(30));
+        co_await boost::beast::http::async_write(stream_, res, boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+        if(ec || !res.keep_alive()) break;
     }
-    std::string response = make_response(body, status);
-    do_write(response);
+    boost::system::error_code close_ec;
+    stream_.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_both, close_ec);
+    stream_.socket().close(close_ec);
 }
 
-void Session::do_write(const std::string& response){
+void Server::start(){
     auto self = shared_from_this();
-    boost::asio::async_write(socket_, boost::asio::buffer(response),
-        [this, self](boost::system::error_code ec, std::size_t length){
-            if(ec){
-                std::cerr << "Send Error: " << ec.message() << "\n";
-                return;
-            }
-            auto it = request_.headers.find("Connection");
-            if(it != request_.headers.end() && it->second == "close"){
-                socket_.close();
-            }
-            else{
-                request_ = Request();
-                do_read();
-            }
-        });
+    boost::asio::co_spawn(
+        acceptor_.get_executor(),
+        [self]() -> boost::asio::awaitable<void>{
+            co_await self->listen();
+        },
+        boost::asio::detached);
+    boost::asio::co_spawn(
+        acceptor_.get_executor(),
+        [self]() -> boost::asio::awaitable<void>{
+            co_await self->cleanup_sessions(std::chrono::minutes(5),
+                                            std::chrono::minutes(30));
+        },
+        boost::asio::detached);
 }
 
-void Server::do_accept(){
-    auto self = shared_from_this();
-    auto socket = std::make_shared<boost::asio::ip::tcp::socket>(acceptor_.get_executor());
-    acceptor_.async_accept(*socket,
-        [self, socket](boost::system::error_code ec){
-            if(ec){
-                std::cerr << "Accept Error: " << ec.message() << "\n";
-            }
-            else{
-                std::cout << "New Connection Accepted\n";
-                std::make_shared<Session>(std::move(*socket), 
-                                          self->router_, 
-                                          self->sessions_,
-                                          self->ai_)->start();
-            }
-            self->do_accept();
-        });
+boost::asio::awaitable<void> Server::listen(){
+    for(;;){
+        boost::system::error_code ec;
+        auto socket = co_await acceptor_.async_accept(
+            boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+        if(ec){
+            if(ec == boost::asio::error::operation_aborted) break;
+            std::cerr << "[server] accept: " << ec.what() << "\n";
+            boost::asio::steady_timer timer(acceptor_.get_executor());
+            timer.expires_after(std::chrono::milliseconds(200));
+            co_await timer.async_wait(boost::asio::use_awaitable);
+            continue;
+        }
+        std::make_shared<Session>(
+            boost::beast::tcp_stream(std::move(socket)), router_)->start();
+    }
 }
 
+boost::asio::awaitable<void> Server::cleanup_sessions(std::chrono::seconds interval, std::chrono::seconds ttl){
+    boost::asio::steady_timer timer(acceptor_.get_executor());
+    for(;;){
+        timer.expires_after(interval);
+        co_await timer.async_wait(boost::asio::use_awaitable);
+        sessions_.cleanup_expired(ttl);
+    }
+}
 //======================================================================
 // Handler
 //======================================================================
-std::string Server::handle_chat(const Request& req){
-    std::string response;
+boost::asio::awaitable<Response> Server::handle_chat(const Request& req){
+    std::string message;
+    std::string session_id;
+    bool parse_ok = true;
+    std::string parse_err;
     try{
         boost::json::value jv = boost::json::parse(req.body);
+        if(!jv.is_object()){
+            throw std::runtime_error("请求体必须是 JSON 对象");
+        }
         // 将json对象转换为c++对象
-        std::string message = std::string(jv.as_object()["message"].as_string());
-        std::string session_id;
-        if(jv.as_object().contains("session_id")){
-            session_id = std::string(jv.as_object()["session_id"].as_string());
+        auto& obj = jv.as_object();
+        if(!obj.contains("message") || !obj["message"].is_string()){
+            throw std::runtime_error("缺少字符串字段 message");
+        }
+        message = std::string(obj["message"].as_string());
+        if(obj.contains("session_id")){
+            if(!obj["session_id"].is_string()){
+                throw std::runtime_error("session_id 必须是字符串");
+            }
+            session_id = std::string(obj["session_id"].as_string());
+            if(session_id.empty()){
+                session_id = sessions_.generate_session_id();
+            }
+            if(session_id.size() > 128){
+                throw std::runtime_error("session_id 过长");
+            }
         }
         else{
             session_id = sessions_.generate_session_id();
         }
-        // 获取上下文
-        auto ctx = sessions_.get_or_create_session(session_id);
-        // 结果
-        std::string reply = ai_.process(message, *ctx);
-        boost::json::object result;
-        result["session_id"] = session_id;
-        result["reply"] = reply;
-        result["message_count"] = ctx->message_count;
-        result["llm_mode"] = ai_.is_llm_configured() ? "deepseek" : "simulation";
-        response = boost::json::serialize(result);
-        std::cout << "[Chat] Session: " << session_id.substr(0, 8) << "... "
-                  << "Count: " << ctx->message_count << std::endl;
+    }catch(std::exception& e){
+        parse_ok = false;
+        parse_err = e.what();
     }
-    catch(const std::exception& e){
-        response = std::string(R"({"error": ")") + e.what() + "\"}";
+    if(!parse_ok){
+        co_return make_error(boost::beast::http::status::bad_request, parse_err);
     }
-    return response;
+    // 获取上下文
+    auto ctx = sessions_.get_or_create_session(session_id, co_await boost::asio::this_coro::executor);
+    // 同一 session 的所有请求在 ctx->strand 上串行，不同 session 互不阻塞
+    std::string body = co_await boost::asio::co_spawn(
+        ctx->strand,
+        [this, ctx, session_id, message]() -> boost::asio::awaitable<std::string>{
+            std::string reply = co_await ai_.process(message, *ctx);
+            boost::json::object result;
+            result["session_id"] = session_id;
+            result["reply"] = reply;
+            result["message_count"] = ctx->message_count;
+            result["llm_mode"] = ai_.is_llm_configured() ? "deepseek" : "simulation";
+            co_return boost::json::serialize(result);
+        },
+        boost::asio::use_awaitable);
+    co_return Response{boost::beast::http::status::ok, std::move(body)};
 }
 
-std::string Server::handle_help(){
-    std::string response;
+Response Server::handle_help() const{
     boost::json::object info;
-    info["step"] = 5;
-    info["title"] = "LLM Integration";
-    info["description"] = "接入 LLM 替代规则匹配";
     info["endpoints"] = boost::json::array({
         boost::json::object({{"path", "/chat"}, {"method", "POST"}, {"params", "message, session_id(optional)"}}),
         boost::json::object({{"path", "/health"}, {"method", "GET"}})
     });
-    info["improvements"] = boost::json::array({
-        "LLM 理解语义",
-        "无需预设规则",
-        "处理任意输入"
-    });
-    response = boost::json::serialize(info);
-    return response;
+    return Response{boost::beast::http::status::ok, boost::json::serialize(info)};
 }
 
-std::string Server::handle_health(){
+Response Server::handle_health() const{
     std::string response;
     boost::json::object health;
     health["status"] = "healthy";
-    health["step"] = 5;
     health["feature"] = "llm";
     health["llm_configured"] = ai_.is_llm_configured();
     health["active_sessions"] = static_cast<int>(sessions_.session_count());
-    response = boost::json::serialize(health);
-    return response;
+    return Response{boost::beast::http::status::ok, boost::json::serialize(health)};
 }

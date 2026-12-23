@@ -19,7 +19,7 @@ std::string SessionManager::generate_session_id(){
     return sid;
 }
 
-std::shared_ptr<ChatContext> SessionManager::get_or_create_session(const std::string& session_id){
+std::shared_ptr<ChatContext> SessionManager::get_or_create_session(const std::string& session_id, boost::asio::any_io_executor ex){
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = sessions_.find(session_id);
     // session_id存在
@@ -29,10 +29,21 @@ std::shared_ptr<ChatContext> SessionManager::get_or_create_session(const std::st
         return it->second;
     }
     // id不存在
-    auto ctx = std::make_shared<ChatContext>();
+    auto ctx = std::make_shared<ChatContext>(std::move(ex));
     ctx->session_id = session_id;
     sessions_[session_id] = ctx;
     return ctx;
+}
+
+void SessionManager::cleanup_expired(std::chrono::seconds ttl){
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for(auto it = sessions_.begin(); it != sessions_.end();){
+        if(now - it->second->last_time > ttl){
+            sessions_.erase(it);
+        }
+        else it++;
+    }
 }
 
 size_t SessionManager::session_count() const{
@@ -40,15 +51,22 @@ size_t SessionManager::session_count() const{
     return sessions_.size();
 }
 
-std::string ChatEngine::process(const std::string& input, ChatContext& ctx){
+std::string ChatEngine::get_api_key(){
+    const char* key = std::getenv("DEEPSEEK_API_KEY");
+    return key ? key : "";
+}
+
+boost::asio::awaitable<std::string> ChatEngine::process(const std::string& input, ChatContext& ctx){
+    // 调用方已经在 ctx.strand 上串行，这里不需要加锁
     ctx.message_count++;
+    const std::string system_prompt =
+        "你是 ThinkZ AI 助手。可以调用 get_weather、calculate、get_current_time 三个工具。"
+        "需要实时数据或精确计算时调用工具，不要凭记忆编造。";
     // ---------- 无 API_KEY：走模拟模式 ----------
     if(!llm_.is_configured()){
         //构建消息历史
         std::vector<std::pair<std::string, std::string>> messages;
-        messages.push_back({"system", 
-               "你是 ThinkZ AI 助手。可以调用 get_weather、calculate、get_current_time 三个工具。"
-               "需要实时数据或精确计算时调用工具，不要凭记忆编造。"});
+        messages.push_back({"system", system_prompt});
         for(const auto& [role, content] : ctx.history){
             messages.push_back({role, content});
         }
@@ -62,15 +80,13 @@ std::string ChatEngine::process(const std::string& input, ChatContext& ctx){
         if(ctx.history.size() > 20){
             ctx.history.erase(ctx.history.begin(), ctx.history.begin() + 2);
         }
-        return reply;
+        co_return reply;
     }
     // ---------- 有 API_KEY：真实 LLM + 工具调用 ----------
     boost::json::array messages;
     messages.push_back(boost::json::object{
         {"role", "system"},
-        {"content",
-         "你是 ThinkZ AI 助手。可以调用 get_weather、calculate、get_current_time 三个工具。"
-         "需要实时数据或精确计算时调用工具，不要凭记忆编造。"}
+        {"content", system_prompt}
     });
     for(const auto& [role, content] : ctx.history){
         messages.push_back(boost::json::object{
@@ -86,7 +102,7 @@ std::string ChatEngine::process(const std::string& input, ChatContext& ctx){
     const int MAX_ITER = 5;
     try{
         for(int iter = 0; iter < MAX_ITER; iter++){
-            LLMResponse resp = llm_.chat(messages, tool_schema);
+            LLMResponse resp = co_await llm_.chat(messages, tool_schema);
             // 无工具调用
             if(!resp.has_tool_calls()){
                 ctx.history.push_back({"user", input});
@@ -94,7 +110,7 @@ std::string ChatEngine::process(const std::string& input, ChatContext& ctx){
                 if(ctx.history.size() > 20){
                 ctx.history.erase(ctx.history.begin(), ctx.history.begin() + 2);
                 }
-                return resp.content;
+                co_return resp.content;
             }
             // 把 assistant 的 tool_calls 消息加回历史
             boost::json::object assistant_msg;
@@ -127,7 +143,7 @@ std::string ChatEngine::process(const std::string& input, ChatContext& ctx){
                 }
                 ToolContext tool_ctx;
                 tool_ctx.session_id = ctx.session_id;
-                ToolResult tr = tools_.execute(tc.name, arg, tool_ctx);
+                ToolResult tr = co_await tools_.execute(tc.name, arg, tool_ctx);
                 boost::json::object tr_obj;
                 tr_obj["success"] = tr.success;
                 if(tr.success){
@@ -141,10 +157,10 @@ std::string ChatEngine::process(const std::string& input, ChatContext& ctx){
                 messages.push_back(boost::json::value(std::move(tool_msg)));
             }
         }
-        return "工具调用次数超过上限，请简化问题后重试。";
+        co_return "工具调用次数超过上限，请简化问题后重试。";
     }
     catch(const std::exception& e){
-        return std::string("LLM 调用失败: ") + e.what();
+        co_return std::string("LLM 调用失败: ") + e.what();
     }
 }
 

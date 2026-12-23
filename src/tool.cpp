@@ -156,13 +156,13 @@ boost::json::array ToolManager::get_all_schemas() const{
     return schemas;
 }
 
-ToolResult ToolManager::execute(const std::string& tool_name, const boost::json::value& arguments, const ToolContext& context){
+boost::asio::awaitable<ToolResult> ToolManager::execute(const std::string& tool_name, const boost::json::value& arguments, const ToolContext& context){
     auto start = std::chrono::steady_clock::now();
     auto tool = get_tool(tool_name);
     if(!tool){
-        return make_result<ToolResult>(false, nullptr, "未找到工具: " + tool_name, start);
+        co_return make_result<ToolResult>(false, nullptr, "未找到工具: " + tool_name, start);
     }
-    return tool->execute(arguments, context);
+    co_return co_await tool->execute(arguments, context);
 }
 
 std::vector<std::string> ToolManager::list_tools() const{
@@ -190,42 +190,44 @@ std::vector<ToolParameter> WeatherTool::get_parameters() const{
     location.type = "string";
     location.description = "城市名称，如：北京、上海、纽约";
     location.required = true;
-    ToolParameter date;
-    date.name = "date";
-    date.type = "string";
-    date.description = "查询日期，如：今天、明天、2024-01-01";
-    date.required = false;
-    date.default_value = "今天";
-    return {location, date};
+    ToolParameter days;
+    days.name = "days";
+    days.type = "integer";
+    days.description = "预报天数，支持 1-30 天，1表示明天，2表示后天、具体日期则减去今天的日期，今天的日期可以调用get_current_time获得";
+    days.required = false;
+    return {location, days};
 }
 
-ToolResult WeatherTool::execute(const boost::json::value& arguements, const ToolContext& context){
+boost::asio::awaitable<ToolResult> WeatherTool::execute(const boost::json::value& arguements, const ToolContext&){
     auto start = std::chrono::steady_clock::now();
     if(!validate_arguments(arguements)){
-        return make_result<ToolResult>(false, nullptr, "参数校验失败", start);
+        co_return make_result<ToolResult>(false, nullptr, "参数校验失败", start);
     }
     std::string location = get_string_or(arguements, "location", "");
-    std::string date = get_string_or(arguements, "date", "今天");
+    int days = 0;
+    if(arguements.as_object().contains("days") && arguements.at("days").is_number()){
+        days = static_cast<int>(arguements.at("days").as_int64());
+    }
     if(location.empty()){
-        return make_result<ToolResult>(false, nullptr, "location 参数不能为空", start);
+        co_return make_result<ToolResult>(false, nullptr, "location 参数不能为空", start);
     }
     try{
-        auto data = query_weather_api(location, date);
-        return make_result<ToolResult>(true, data, "", start);
+        auto data = co_await query_weather_api(location, days);
+        co_return make_result<ToolResult>(true, data, "", start);
     }
     catch(const std::exception& e){
-        return make_result<ToolResult>(false, nullptr, e.what(), start);
+        co_return make_result<ToolResult>(false, nullptr, e.what(), start);
     }
 }
 
-boost::json::value WeatherTool::query_weather_api(const std::string& location, const std::string& date){
+boost::asio::awaitable<boost::json::value> WeatherTool::query_weather_api(const std::string& location, const int days){
     const std::string api_host = get_env_required("QWEATHER_API_HOST");
     const std::string api_key = get_env_required("QWEATHER_API_KEY");
     std::map<std::string, std::string> headers = {
         {"X-QW-Api-Key", api_key}
     };
     // 将城市名转换为经纬度
-    std::string geo_body = https_get(
+    std::string geo_body = co_await https_->get(
         api_host,
         "/geo/v2/city/lookup?location=" + url_encode(location),
         headers);
@@ -238,26 +240,46 @@ boost::json::value WeatherTool::query_weather_api(const std::string& location, c
     auto loc = geo_root["location"].as_array()[0].as_object();
     std::string lat(loc["lat"].as_string());
     std::string lon(loc["lon"].as_string());
-    // 获取实时天气
-    std::string weather_body = https_get(
+    // days为0获取实时天气
+    if(days == 0){
+        std::string weather_body = co_await https_->get(
+          api_host,
+          "/weather/v1/current/" + lat + '/' + lon,
+          headers);
+        auto weather_root = boost::json::parse(weather_body).as_object();
+        if(!weather_root.contains("condition") || !weather_root.contains("temperature")){
+            throw std::runtime_error("天气接口返回格式错误");
+        }
+        // 接收数据
+        std::string condition(weather_root["condition"].as_object()["text"].as_string());
+        double temperature = weather_root["temperature"].as_object()["value"].as_double();
+        double feelsLike = weather_root["feelsLike"].as_object()["value"].as_double();
+        double humidity = weather_root["humidity"].as_double();
+        boost::json::object result;
+        result["condition"] = condition;
+        result["temperature"] = temperature;
+        result["feelsLike"] = feelsLike;
+        result["humidity"] = humidity;
+        co_return std::move(result);
+    }
+    std::string weather_body = co_await https_->get(
         api_host,
-        "/weather/v1/current/" + lat + '/' + lon,
+        "/weather/v1/daily/" + lat + '/' + lon + "?days=" + std::to_string(days),
         headers);
-    auto weather_root = boost::json::parse(weather_body).as_object();
-    if(!weather_root.contains("condition") || !weather_root.contains("temperature")){
+    auto weather_root = boost::json::parse(weather_body).as_object()["days"].as_array()[0].as_object()["daytime"].as_object();
+    if(!weather_root.contains("temperatureMax") || !weather_root.contains("condition")){
         throw std::runtime_error("天气接口返回格式错误");
     }
-    // 接收数据
     std::string condition(weather_root["condition"].as_object()["text"].as_string());
-    double temperature = weather_root["temperature"].as_object()["value"].as_double();
-    double feelsLike = weather_root["feelsLike"].as_object()["value"].as_double();
+    double temperatureMax = weather_root["temperatureMax"].as_object()["value"].as_double();
+    double temperatureMin = weather_root["temperatureMin"].as_object()["value"].as_double();
     double humidity = weather_root["humidity"].as_double();
     boost::json::object result;
     result["condition"] = condition;
-    result["temperature"] = temperature;
-    result["feelsLike"] = feelsLike;
+    result["temperatureMax"] = temperatureMax;
+    result["temperatureMin"] = temperatureMin;
     result["humidity"] = humidity;
-    return result;
+    co_return std::move(result);
 }
 
 std::string CalculatorTool::get_name() const{
@@ -277,28 +299,28 @@ std::vector<ToolParameter> CalculatorTool::get_parameters() const{
     return {expression};
 }
 
-ToolResult CalculatorTool::execute(const boost::json::value& arguements, const ToolContext& context){
+boost::asio::awaitable<ToolResult> CalculatorTool::execute(const boost::json::value& arguements, const ToolContext& context){
     auto start = std::chrono::steady_clock::now();
     if(!validate_arguments(arguements)){
-        return make_result<ToolResult>(false, nullptr, "参数校验失败", start);
+        co_return make_result<ToolResult>(false, nullptr, "参数校验失败", start);
     }
     std::string expression = get_string_or(arguements, "expression", "");
     if(!validate_expression(expression)){
-        return make_result<ToolResult>(false, nullptr, "表达式为空或过长(128字符内)", start);
+        co_return make_result<ToolResult>(false, nullptr, "表达式为空或过长(128字符内)", start);
     }
     exprtk::expression<double> expr;
     exprtk::parser<double> parser;
     if(!parser.compile(expression, expr)){
-        return make_result<ToolResult>(false, nullptr, "表达式编译错误: " + parser.error(), start);
+        co_return make_result<ToolResult>(false, nullptr, "表达式编译错误: " + parser.error(), start);
     }
     double value = expr.value();
     if(std::isnan(value) || std::isinf(value)){
-        return make_result<ToolResult>(false, nullptr, "计算结果无效", start);
+        co_return make_result<ToolResult>(false, nullptr, "计算结果无效", start);
     }
     boost::json::object result;
     result["expression"] = expression;
     result["value"] = value;
-    return make_result<ToolResult>(true, result, "", start);
+    co_return make_result<ToolResult>(true, result, "", start);
 }
 
 bool CalculatorTool::validate_expression(const std::string& expression){
@@ -337,10 +359,10 @@ std::vector<ToolParameter> TimeTool::get_parameters() const{
     return {timezone, format};
 }
 
-ToolResult TimeTool::execute(const boost::json::value& arguements, const ToolContext& context){
+boost::asio::awaitable<ToolResult> TimeTool::execute(const boost::json::value& arguements, const ToolContext& context){
     auto start = std::chrono::steady_clock::now();
     if(!validate_arguments(arguements)){
-        return make_result<ToolResult>(false, nullptr, "参数校验失败", start);
+        co_return make_result<ToolResult>(false, nullptr, "参数校验失败", start);
     }
     std::string timezone = get_string_or(arguements, "timezone", "Asia/Shanghai");
     std::string format = get_string_or(arguements, "format", "YYYY-MM-DD HH:mm:ss");
@@ -371,7 +393,7 @@ ToolResult TimeTool::execute(const boost::json::value& arguements, const ToolCon
     };
     auto it = tz_offsets.find(timezone);
     if(it == tz_offsets.end()){
-        return make_result<ToolResult>(false, nullptr, "不支持的时区: " + timezone, start);
+        co_return make_result<ToolResult>(false, nullptr, "不支持的时区: " + timezone, start);
     }
     // 先转UTC再计算偏移
     std::time_t now = std::time(nullptr);
@@ -388,5 +410,5 @@ ToolResult TimeTool::execute(const boost::json::value& arguements, const ToolCon
     result["timezone"] = timezone;
     result["format"] = format;
     result["time"] = buf;
-    return make_result<ToolResult>(true, result, "", start);
+    co_return make_result<ToolResult>(true, result, "", start);
 }

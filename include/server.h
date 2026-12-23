@@ -1,11 +1,17 @@
 #pragma once
 #include<boost/asio.hpp>
+#include<boost/asio/thread_pool.hpp>
+#include<boost/asio/awaitable.hpp>
+#include<boost/beast/core.hpp>
+#include<boost/beast/http.hpp>
 #include<string>
 #include<map>
 #include<optional>
 #include<array>
 #include<functional>
 #include<sstream>
+#include<algorithm>
+#include<thread>
 #include<regex>
 #include"chat_engine.h"
 
@@ -18,7 +24,7 @@
 // hello                                ← 正文（body），长度由 Content-Length 决定
 //======================================================================
 
-struct Request {
+struct Request{
     // 请求行
     std::string method;           // GET, POST, PUT, DELETE...
     std::string path;             // /api/chat（不含查询参数）
@@ -42,23 +48,17 @@ struct Request {
     }
 };
 
-class HttpParser{
-public:
-    // 解析 HTTP 请求 返回 true 表示解析成功，false 表示数据不完整或格式错误
-    bool parse(const char* data, size_t length, Request& req);
-private:
-    // 解析请求头
-    bool parse_headers(const std::string& header_data, Request& req);
-    // 解析查询参数
-    void parse_query_string(const std::string& qs, std::map<std::string, std::string>& params);
-    std::string buffer_;  // 累积的接收数据
+struct Response{
+    boost::beast::http::status status = boost::beast::http::status::ok;
+    std::string body;
+    std::string content_type = "application/json";
 };
 
 //======================================================================
 // 路由匹配
 //======================================================================
 // Handler 类型：接收 Request，返回 Response
-using Handler = std::function<std::string(const std::optional<Request>&)>;
+using Handler = std::function<boost::asio::awaitable<Response>(const Request&)>;
 
 struct RouteMatch {
     Handler handler;
@@ -81,6 +81,7 @@ private:
         std::string path;
         Handler handler;
         std::vector<std::string> param_names;  // 路径参数名
+        std::regex regex;
     };
     // 路由集合
     std::vector<Route> routes_;
@@ -92,46 +93,32 @@ private:
 class Session : public std::enable_shared_from_this<Session>{
 public:
     // 构造函数
-    Session(boost::asio::ip::tcp::socket socket, Router& router, SessionManager& sessions, ChatEngine& ai)
-        : socket_(std::move(socket)),
-          router_(router),
-          sessions_(sessions),
-          ai_(ai){}
+    Session(boost::beast::tcp_stream stream, Router& router)
+        : stream_(std::move(stream)), router_(router){}
     // 开始
-    void start(){
-        do_read();
-    }
+    void start();
 private:
-    // 读取请求
-    void do_read();
-    // 处理请求
-    void handle_request();
-    // 回应报文
-    void do_write(const std::string& response);
-    boost::asio::ip::tcp::socket socket_;
-    std::array<char, 8192> buffer_;
+    boost::asio::awaitable<void> run();
+    boost::beast::tcp_stream stream_;
+    boost::beast::flat_buffer buffer_;
     Router& router_;
-    HttpParser parser_;
-    Request request_;
-    SessionManager& sessions_;
-    ChatEngine& ai_;
+
 };
 
 class Server : public std::enable_shared_from_this<Server>{
 public:
     // 构造函数
-    Server(boost::asio::io_context& io, std::uint16_t port)
-        : acceptor_(io, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), port)){
-            
-    };
+    Server(boost::asio::io_context& io, std::uint16_t port) :
+        acceptor_(io, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), port)){}
     Router& router(){ return router_; }
     SessionManager& sessions(){ return sessions_; }
-    void start(){ do_accept(); }
-    std::string handle_chat(const Request& req);
-    std::string handle_help();
-    std::string handle_health();
+    void start();
+    boost::asio::awaitable<Response> handle_chat(const Request& req);
+    Response handle_help() const;
+    Response handle_health() const;
 private:
-    void do_accept();
+    boost::asio::awaitable<void> listen();
+    boost::asio::awaitable<void> cleanup_sessions(std::chrono::seconds intervals, std::chrono::seconds ttl);
     boost::asio::ip::tcp::acceptor acceptor_;
     Router router_;
     SessionManager sessions_;

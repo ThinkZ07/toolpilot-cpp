@@ -4,6 +4,7 @@
 #include<vector>
 #include<map>
 #include<memory>
+#include"async_https.h"
 
 //======================================================================
 // 核心接口定义
@@ -44,7 +45,7 @@ public:
     // 获取参数定义
     virtual std::vector<ToolParameter> get_parameters() const = 0;
     // 执行工具
-    virtual ToolResult execute(const boost::json::value& arguements, const ToolContext& context) = 0;
+    virtual boost::asio::awaitable<ToolResult> execute(const boost::json::value& arguements, const ToolContext& context) = 0;
     // 验证参数
     virtual bool validate_arguments(const boost::json::value& arguments) const;
     // 生成 JSON Schema
@@ -63,7 +64,7 @@ public:
     // 获取所有工具的 Schema
     boost::json::array get_all_schemas() const;
     // 执行工具
-    ToolResult execute(
+    boost::asio::awaitable<ToolResult> execute(
         const std::string& tool_name,
         const boost::json::value& arguments,
         const ToolContext& context
@@ -80,12 +81,14 @@ private:
 // 天气查询工具（使用和风天气API）
 class WeatherTool : public ITool{
 public:
+    WeatherTool(std::shared_ptr<AsyncHttpsClient> https) : https_(std::move(https)){}
     std::string get_name() const override;
     std::string get_description() const override;
     std::vector<ToolParameter> get_parameters() const override;
-    ToolResult execute(const boost::json::value& arguements, const ToolContext& context) override;
+    boost::asio::awaitable<ToolResult> execute(const boost::json::value& arguements, const ToolContext& context) override;
 private:
-    boost::json::value query_weather_api(const std::string& location, const std::string& date);
+    std::shared_ptr<AsyncHttpsClient> https_;
+    boost::asio::awaitable<boost::json::value> query_weather_api(const std::string& location, const int days);
 };
 // 计算器工具（使用exptrk头文件）
 class CalculatorTool : public ITool{
@@ -93,7 +96,7 @@ public:
     std::string get_name() const override;
     std::string get_description() const override;
     std::vector<ToolParameter> get_parameters() const override;
-    ToolResult execute(const boost::json::value& arguements, const ToolContext& context) override;
+    boost::asio::awaitable<ToolResult> execute(const boost::json::value& arguements, const ToolContext& context) override;
 private:
     bool validate_expression(const std::string& expression);
 };
@@ -103,5 +106,5 @@ public:
     std::string get_name() const override;
     std::string get_description() const override;
     std::vector<ToolParameter> get_parameters() const override;
-    ToolResult execute(const boost::json::value& arguements, const ToolContext& context) override;
+    boost::asio::awaitable<ToolResult> execute(const boost::json::value& arguements, const ToolContext& context) override;
 };

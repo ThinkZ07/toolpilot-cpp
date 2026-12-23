@@ -2,6 +2,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <algorithm>
 #include <thread>
 #include "server.h"
 #include "utils.h"
@@ -13,32 +14,37 @@ int main() {
         auto server = std::make_shared<Server>(io, 8080);
 
         std::cout << "========================================\n"
-                  << "             LLM Integration            \n"
+                  << "             ThinkZ Project             \n"
                   << "========================================\n\n"
                   << "Server listening on http://localhost:8080\n"
                   << std::endl;
 
-        server->router().add_route("POST", "/chat", 
-            [server](const std::optional<Request>& req) -> std::string{
-                if(!req.has_value()){
-                    return R"({"error":"missing request"})";
-                }
-                return server->handle_chat(req.value());
+        server->router().add_route("POST", "/chat",
+            [server](const Request& req) -> boost::asio::awaitable<Response> {
+                co_return co_await server->handle_chat(req);
             });
         server->router().add_route("GET", "/help",
-            [server](const std::optional<Request>& req) -> std::string{
-                return server->handle_help();
+            [server](const Request&) -> boost::asio::awaitable<Response> {
+                co_return server->handle_help();
             });
         server->router().add_route("GET", "/health",
-            [server](const std::optional<Request>& req) -> std::string{
-                return server->handle_health();
+            [server](const Request&) -> boost::asio::awaitable<Response> {
+                co_return server->handle_health();
             });
         
         server->start();
 
+        unsigned thread_count = std::max(1u, std::thread::hardware_concurrency());
         std::vector<std::thread> threads;
-        for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) {
-            threads.emplace_back([&io]() { io.run(); });
+        threads.reserve(thread_count);
+        for (unsigned i = 0; i < thread_count; ++i) {
+            threads.emplace_back([&io](){
+                try{
+                    io.run();
+                }catch(std::exception& e){
+                    std::cerr << "io_context worker error: " << e.what() << "\n";
+                }
+            });
         }
         
         for (auto& t : threads) {

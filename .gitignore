@@ -1,4 +1,6 @@
 build/
+bin/
+test/
 .env
 *.exe
 *.o

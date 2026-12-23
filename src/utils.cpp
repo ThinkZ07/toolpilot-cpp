@@ -90,13 +90,6 @@ std::string to_lower(const std::string& s){
     return result;
 }
 
-std::string make_response(const std::string& body, const std::string status){
-    return "HTTP/1.1 " + status + "\r\n"
-           "Content-Length: " + std::to_string(body.size()) + "\r\n"
-           "\r\n" +
-           body;
-}
-
 bool check_type(const boost::json::value& v, const std::string& type){
     if (type == "string")  return v.is_string();
     if (type == "integer") return v.is_int64() || v.is_uint64();
@@ -121,62 +114,6 @@ std::string get_string_or(const boost::json::value& arguement, const char* key, 
         return std::string(it->value().as_string());
     }
     return default_value;
-}
-
-// 构造HTTP请求
-namespace{
-std::string https_request(boost::beast::http::verb method, const std::string& host, const std::string& target, const std::string& body, const std::map<std::string, std::string>& headers, const std::string& content_type){
-    boost::asio::io_context io;
-    boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12_client);
-    ctx.set_default_verify_paths();
-    boost::asio::ip::tcp::resolver resolver(io);
-    boost::beast::ssl_stream<boost::beast::tcp_stream> stream(io, ctx);
-    if(!SSL_set_tlsext_host_name(stream.native_handle(), host.c_str())){
-        throw std::runtime_error("SNI 设置失败");
-    }
-    auto result = resolver.resolve(host, "443");
-    boost::beast::get_lowest_layer(stream).connect(result);
-    stream.handshake(boost::asio::ssl::stream_base::client);
-    boost::beast::http::request<boost::beast::http::string_body> req{method, target, 11};
-    req.set(boost::beast::http::field::host, host);
-    req.set(boost::beast::http::field::user_agent, "ThinkZ/1.0");
-    if(!content_type.empty()){
-        req.set(boost::beast::http::field::content_type, content_type);
-    }
-    for(const auto& [k, v] : headers){
-        req.set(k, v);
-    }
-    req.body() = body;
-    // GET 且 body 为空时不需要 Content-Length；POST 或有 body 时自动计算
-    if(method == boost::beast::http::verb::post || !body.empty()){
-        req.prepare_payload();
-    }
-    boost::beast::http::write(stream, req);
-    boost::beast::flat_buffer flat_buf;
-    boost::beast::http::response<boost::beast::http::string_body> res;
-    boost::beast::http::read(stream, flat_buf, res);
-    boost::beast::error_code ec;
-    stream.shutdown(ec);
-    std::string res_body = res.body();
-    auto encoding = res[boost::beast::http::field::content_encoding];
-    if(encoding == "gzip" && !res_body.empty()){
-        res_body = gzip_decompress(res_body);
-    }
-    if(res.result_int() != 200){
-        throw std::runtime_error(
-            "HTTPS 请求失败，HTTP " + std::to_string(res.result_int()) +
-            ": " + res_body);
-    }
-    return res_body;
-}
-}   //namespace
-
-std::string https_get(const std::string& host, const std::string& target, const std::map<std::string, std::string>& headers){
-    return https_request(boost::beast::http::verb::get, host, target, "", headers, "");
-}
-
-std::string https_post(const std::string& host, const std::string& target, const std::string& body, const std::map<std::string, std::string>& headers, const std::string& content_type){
-    return https_request(boost::beast::http::verb::post, host, target, body, headers, content_type);
 }
 
 std::string gzip_decompress(const std::string& compressed){
